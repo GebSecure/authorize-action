@@ -1,0 +1,122 @@
+name: GebSecure authorize
+description: Ask GebSecure whether this workflow may perform an action (for example a production deploy), waiting for human approval when policy requires it.
+author: GebSecure
+branding:
+  icon: shield
+  color: blue
+
+# Credentials come from the job environment: GEBSECURE_CLIENT_SECRET (the pipeline's identity; recommended) or
+# GEBSECURE_API_KEY. Pass them from repository secrets in `env:`; never as inputs, which are logged in plain text.
+
+inputs:
+  action:
+    description: Action to authorize, e.g. deploy:create
+    required: true
+  resource:
+    description: Resource the action applies to, e.g. aws:production
+    required: true
+  context:
+    description: Extra request context as a JSON object. The workflow's repository, ref, commit, actor, workflow, run id and event are always added under "github".
+    required: false
+    default: '{}'
+  wait:
+    description: Wait for a human approval when policy requires one ("true" or "false")
+    required: false
+    default: 'true'
+  timeout:
+    description: Seconds to wait for the approval
+    required: false
+    default: '1800'
+  poll-interval:
+    description: Seconds between approval checks
+    required: false
+    default: '5'
+  fail-on-deny:
+    description: Fail the step when the decision is DENY or approval is not granted ("true" or "false"). With "false", branch on the decision output instead.
+    required: false
+    default: 'true'
+  dry-run:
+    description: Evaluate without recording usage or creating an approval request ("true" or "false")
+    required: false
+    default: 'false'
+  api-url:
+    description: Control-plane API URL (default https://api.gebsecure.com, or GEBSECURE_API_URL)
+    required: false
+    default: ''
+  gateway-url:
+    description: Gateway URL (default https://gateway.gebsecure.com, or GEBSECURE_GATEWAY_URL)
+    required: false
+    default: ''
+  cli-version:
+    description: Version (or npm range) of @gebsecure01/cli to install
+    required: false
+    default: '^0.2.0'
+
+outputs:
+  decision:
+    description: ALLOW, DENY or APPROVAL_REQUIRED
+    value: ${{ steps.authorize.outputs.decision }}
+  decision-id:
+    description: Id of the final decision (find it in the GebSecure audit log)
+    value: ${{ steps.authorize.outputs.decision_id }}
+  approval-id:
+    description: Id of the approval request, when one was needed
+    value: ${{ steps.authorize.outputs.approval_id }}
+  approval-url:
+    description: Console link to the approval request, when one was needed
+    value: ${{ steps.authorize.outputs.approval_url }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+
+    - name: Install the GebSecure CLI
+      shell: bash
+      env:
+        CLI_VERSION: ${{ inputs.cli-version }}
+      run: npm install -g --no-fund --no-audit "@gebsecure01/cli@${CLI_VERSION}"
+
+    - name: Authorize with GebSecure
+      id: authorize
+      shell: bash
+      # Inputs reach the script only through environment variables, never interpolated into it.
+      env:
+        IN_ACTION: ${{ inputs.action }}
+        IN_RESOURCE: ${{ inputs.resource }}
+        IN_CONTEXT: ${{ inputs.context }}
+        IN_WAIT: ${{ inputs.wait }}
+        IN_TIMEOUT: ${{ inputs.timeout }}
+        IN_POLL: ${{ inputs.poll-interval }}
+        IN_FAIL_ON_DENY: ${{ inputs.fail-on-deny }}
+        IN_DRY_RUN: ${{ inputs.dry-run }}
+        IN_API_URL: ${{ inputs.api-url }}
+        IN_GATEWAY_URL: ${{ inputs.gateway-url }}
+      run: |
+        set -uo pipefail
+        CONTEXT_FILE="$(mktemp)"
+        node -e '
+          let extra;
+          try { extra = JSON.parse(process.env.IN_CONTEXT || "{}"); } catch { console.error("::error::input \"context\" is not valid JSON"); process.exit(2); }
+          if (!extra || typeof extra !== "object" || Array.isArray(extra)) { console.error("::error::input \"context\" must be a JSON object"); process.exit(2); }
+          const e = process.env;
+          const github = { repository: e.GITHUB_REPOSITORY, ref: e.GITHUB_REF, sha: e.GITHUB_SHA, actor: e.GITHUB_ACTOR, workflow: e.GITHUB_WORKFLOW, runId: e.GITHUB_RUN_ID, runAttempt: e.GITHUB_RUN_ATTEMPT, event: e.GITHUB_EVENT_NAME, serverUrl: e.GITHUB_SERVER_URL };
+          require("fs").writeFileSync(process.argv[1], JSON.stringify({ ...extra, github }));
+        ' "$CONTEXT_FILE" || exit 2
+
+        ARGS=(authorize "$IN_ACTION" "$IN_RESOURCE" --context "@$CONTEXT_FILE" --timeout "$IN_TIMEOUT" --poll-interval "$IN_POLL")
+        [ "$IN_WAIT" = "true" ] && ARGS+=(--wait)
+        [ "$IN_DRY_RUN" = "true" ] && ARGS+=(--dry-run)
+        [ -n "$IN_API_URL" ] && ARGS+=(--api-url "$IN_API_URL")
+        [ -n "$IN_GATEWAY_URL" ] && ARGS+=(--gateway-url "$IN_GATEWAY_URL")
+
+        gebsecure "${ARGS[@]}"
+        CODE=$?
+        rm -f "$CONTEXT_FILE"
+        # 10 = denied (or approval rejected/expired), 11 = approval required and not granted.
+        if { [ "$CODE" -eq 10 ] || [ "$CODE" -eq 11 ]; } && [ "$IN_FAIL_ON_DENY" != "true" ]; then
+          exit 0
+        fi
+        exit "$CODE"
